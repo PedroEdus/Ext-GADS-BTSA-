@@ -23,13 +23,23 @@ Regras da stack Buriti:
 import argparse
 import json
 import os
+import time
 from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 from dotenv import load_dotenv
 from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
+from google.api_core import exceptions as gax
 from google.cloud import bigquery
+
+# Erros transitórios do lado do Google (servidor/rede). Retryáveis com backoff.
+ERROS_TRANSITORIOS = (
+    gax.InternalServerError,   # 500 "Internal error encountered."
+    gax.ServiceUnavailable,    # 503
+    gax.DeadlineExceeded,      # timeout
+)
+MAX_TENTATIVAS = 4
 
 load_dotenv()
 
@@ -78,26 +88,37 @@ def _carregar_contas() -> list[dict]:
 def extrair_conta(client: GoogleAdsClient, customer_id: str, inicio: str, fim: str) -> list[dict]:
     ga_service = client.get_service("GoogleAdsService")
     query = GAQL.format(inicio=inicio, fim=fim)
-    stream = ga_service.search_stream(customer_id=customer_id, query=query)
 
-    linhas = []
-    for batch in stream:
-        for r in batch.results:
-            linhas.append({
-                "date":                     r.segments.date,
-                "customer_id":              r.customer.id,
-                "customer_name":            r.customer.descriptive_name,
-                "campaign_id":              r.campaign.id,
-                "campaign_name":            r.campaign.name,
-                "campaign_status":          r.campaign.status.name,
-                "advertising_channel_type": r.campaign.advertising_channel_type.name,
-                "impressions":              r.metrics.impressions,
-                "clicks":                   r.metrics.clicks,
-                "cost":                     r.metrics.cost_micros / 1_000_000,
-                "conversions":              r.metrics.conversions,
-                "conversions_value":        r.metrics.conversions_value,
-            })
-    return linhas
+    # Retry com backoff exponencial para erros transitórios do Google (500/503/timeout).
+    # A iteração do stream precisa ficar dentro do try: o erro só estoura ao consumir.
+    for tentativa in range(MAX_TENTATIVAS):
+        try:
+            stream = ga_service.search_stream(customer_id=customer_id, query=query)
+            linhas = []
+            for batch in stream:
+                for r in batch.results:
+                    linhas.append({
+                        "date":                     r.segments.date,
+                        "customer_id":              r.customer.id,
+                        "customer_name":            r.customer.descriptive_name,
+                        "campaign_id":              r.campaign.id,
+                        "campaign_name":            r.campaign.name,
+                        "campaign_status":          r.campaign.status.name,
+                        "advertising_channel_type": r.campaign.advertising_channel_type.name,
+                        "impressions":              r.metrics.impressions,
+                        "clicks":                   r.metrics.clicks,
+                        "cost":                     r.metrics.cost_micros / 1_000_000,
+                        "conversions":              r.metrics.conversions,
+                        "conversions_value":        r.metrics.conversions_value,
+                    })
+            return linhas
+        except ERROS_TRANSITORIOS as e:
+            if tentativa == MAX_TENTATIVAS - 1:
+                raise
+            espera = 2 ** tentativa  # 1s, 2s, 4s
+            print(f"   [{customer_id}] {type(e).__name__} transitório — "
+                  f"retry {tentativa + 1}/{MAX_TENTATIVAS} em {espera}s")
+            time.sleep(espera)
 
 
 def ultima_data_bq(client: bigquery.Client) -> date | None:
@@ -149,6 +170,10 @@ def extrair(inicio: str, fim: str) -> pd.DataFrame:
             print(f"   [{cid}] {c.get('nome', '')}: {len(linhas)} linhas")
         except GoogleAdsException as ex:
             print(f"   [{cid}] {c.get('nome', '')}: ERRO — {ex.failure.errors[0].message}")
+        except ERROS_TRANSITORIOS as ex:
+            # Esgotou os retries: pula esta conta para não derrubar as demais.
+            print(f"   [{cid}] {c.get('nome', '')}: ERRO transitório persistente "
+                  f"após {MAX_TENTATIVAS} tentativas ({type(ex).__name__}) — conta pulada")
     return pd.DataFrame(todas)
 
 
